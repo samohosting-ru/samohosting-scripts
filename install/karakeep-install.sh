@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2021-2026 community-scripts ORG
+# Author: MickLesk (Canbiz) & vhsdream
+# License: MIT | https://github.com/community-scripts/ProxmoxVE/raw/main/LICENSE
+# Source: https://karakeep.app/ | Github: https://github.com/karakeep-app/karakeep
+
+source /dev/stdin <<<"$FUNCTIONS_FILE_PATH"
+color
+verb_ip6
+catch_errors
+setting_up_container
+network_check
+update_os
+
+msg_info "Installing Dependencies"
+$STD apt install -y \
+  ca-certificates \
+  chromium \
+  ffmpeg \
+  fonts-urw-base35 \
+  poppler-data \
+  poppler-utils \
+  python3-pip
+msg_ok "Installed Dependencies"
+
+fetch_and_deploy_gh_release "monolith" "Y2Z/monolith" "singlefile" "latest" "/usr/bin" "monolith-cli-linux-$(arch_resolve "x86_64" "aarch64")"
+fetch_and_deploy_gh_release "yt-dlp" "yt-dlp/yt-dlp-nightly-builds" "singlefile" "latest" "/usr/bin" "$(arch_resolve "yt-dlp_linux" "yt-dlp_linux_aarch64")"
+fetch_and_deploy_gh_release "deno" "denoland/deno" "prebuild" "latest" "/usr/local/bin" "deno-$(uname -m)-unknown-linux-gnu.zip"
+setup_meilisearch
+
+NODE_VERSION="26" setup_nodejs
+
+msg_info "Installing external JavaScript Extension for yt-dlp"
+$STD pip install -U yt-dlp-ejs --break-system-packages
+mkdir -p ~/.config/pip
+cat <<EOF >~/.config/pip/pip.conf
+[global]
+break-system-packages = true
+EOF
+msg_ok "Installed external JavaScript Extension for yt-dlp"
+
+msg_info "Installing karakeep"
+RELEASE="${var_appversion:-$(npm view @karakeep/web version)}"
+RELEASE="${RELEASE#v}"
+$STD npm install --prefix /opt/karakeep --ignore-scripts --no-audit --no-fund \
+  "@karakeep/web@${RELEASE}" "@karakeep/workers@${RELEASE}" @karakeep/cli
+ln -s node_modules/@karakeep /opt/karakeep/apps
+echo "$RELEASE" >~/.karakeep
+cat <<'EOF' >/usr/bin/karakeep
+#!/usr/bin/env node
+import('/opt/karakeep/apps/cli/dist/index.mjs')
+EOF
+chmod +x /usr/bin/karakeep
+
+export DATA_DIR=/opt/karakeep_data
+karakeep_SECRET=$(random_password 24)
+mkdir -p /etc/karakeep
+cat <<EOF >/etc/karakeep/karakeep.env
+SERVER_VERSION=${RELEASE}
+NEXTAUTH_SECRET="$karakeep_SECRET"
+NEXTAUTH_URL="http://localhost:3000"
+DATA_DIR=${DATA_DIR}
+MEILI_ADDR="http://127.0.0.1:7700"
+MEILI_MASTER_KEY="$MEILISEARCH_MASTER_KEY"
+BROWSER_WEB_URL="http://127.0.0.1:9222"
+DB_WAL_MODE=true
+
+# If you're planning to use OpenAI for tagging. Uncomment the following line:
+# OPENAI_API_KEY="<API_KEY>"
+
+# If you're planning to use ollama for tagging, uncomment the following lines:
+# OLLAMA_BASE_URL="<OLLAMA_ADDR>"
+# OLLAMA_KEEP_ALIVE="5m"
+
+# You can change the models used by uncommenting the following lines, and changing them according to your needs:
+# INFERENCE_TEXT_MODEL="gpt-4o-mini"
+# INFERENCE_IMAGE_MODEL="gpt-4o-mini" 
+
+# Additional inference defaults
+# INFERENCE_CONTEXT_LENGTH="2048"
+# INFERENCE_ENABLE_AUTO_TAGGING=true
+# INFERENCE_ENABLE_AUTO_SUMMARIZATION=false
+
+# Crawler defaults
+# CRAWLER_NUM_WORKERS="1"
+# CRAWLER_DOWNLOAD_BANNER_IMAGE=true
+# CRAWLER_STORE_SCREENSHOT=true
+# CRAWLER_FULL_PAGE_SCREENSHOT=false
+# CRAWLER_FULL_PAGE_ARCHIVE=false
+# CRAWLER_VIDEO_DOWNLOAD=false
+# CRAWLER_VIDEO_DOWNLOAD_MAX_SIZE="50"
+# CRAWLER_ENABLE_ADBLOCKER=true
+EOF
+msg_ok "Installed karakeep"
+
+msg_info "Running Database Migration"
+mkdir -p ${DATA_DIR}
+cd /opt/karakeep/apps/web
+$STD node migrate.cjs
+msg_ok "Database Migration Completed"
+
+msg_info "Creating Services"
+cat <<EOF >/etc/systemd/system/karakeep-web.service
+[Unit]
+Description=karakeep Web
+Wants=network.target karakeep-workers.service
+After=network.target karakeep-workers.service
+
+[Service]
+ExecStart=/usr/bin/node server.js
+WorkingDirectory=/opt/karakeep/apps/web
+EnvironmentFile=/etc/karakeep/karakeep.env
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<EOF >/etc/systemd/system/karakeep-browser.service
+[Unit]
+Description=karakeep Headless Browser
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --hide-scrollbars
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat <<EOF >/etc/systemd/system/karakeep-workers.service
+[Unit]
+Description=karakeep Workers
+Wants=network.target karakeep-browser.service meilisearch.service
+After=network.target karakeep-browser.service meilisearch.service
+
+[Service]
+ExecStart=/usr/bin/node dist/index.js
+WorkingDirectory=/opt/karakeep/apps/workers
+EnvironmentFile=/etc/karakeep/karakeep.env
+Restart=always
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl enable -q --now karakeep-browser karakeep-workers karakeep-web
+msg_ok "Created Services"
+
+motd_ssh
+customize
+cleanup_lxc
